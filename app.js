@@ -9801,6 +9801,10 @@ async function addTaskComment(input) {
     `Comment added to Task ${formatTaskId(task.id)} (${task.description || "Untitled task"}): ${commentText}`
   );
   setStatus("Task comment added.", "success");
+
+  if (state.taskProcessSession?.currentTaskId === task.id) {
+    await skipTaskProcessItem(task.id);
+  }
 }
 
 async function toggleMessageReaction(messageId, reactionInput) {
@@ -13912,12 +13916,11 @@ function scheduleTaskTimerReminder(task) {
   const elapsedMs = Date.now() - getTimestampMillis(reminderAnchorStartedAt);
   const delayMs = Math.max(0, TASK_TIMER_REMINDER_MS - elapsedMs);
   const timeoutId = window.setTimeout(() => {
-    const reminderCount = getElapsedTaskTimerReminderCount(reminderAnchorStartedAt);
     void handleTaskTimerReminder({
       ...task,
       reminderAnchorStartedAt,
-      reminderCount,
-      unattendedSince: reminderCount > 0 ? getTaskTimerUnattendedSince(reminderAnchorStartedAt) : null,
+      reminderCount: 0,
+      unattendedSince: null,
       reminderToken,
     });
   }, delayMs);
@@ -14025,32 +14028,6 @@ function scheduleTaskTimerFollowUpReminder(task) {
   state.taskTimerReminderTimeouts.set(task.id, { timeoutId });
 }
 
-function getElapsedTaskTimerReminderCount(startedAt) {
-  const startedTime = getTimestampMillis(startedAt);
-
-  if (!startedTime) {
-    return 0;
-  }
-
-  const elapsedMs = Date.now() - startedTime;
-
-  if (elapsedMs < TASK_TIMER_REMINDER_MS) {
-    return 0;
-  }
-
-  return Math.floor((elapsedMs - TASK_TIMER_REMINDER_MS) / TASK_TIMER_REPEAT_REMINDER_MS);
-}
-
-function getTaskTimerUnattendedSince(startedAt) {
-  const startedTime = getTimestampMillis(startedAt);
-
-  if (!startedTime) {
-    return new Date();
-  }
-
-  return new Date(startedTime + TASK_TIMER_REMINDER_MS);
-}
-
 function isTaskTimerReminderDue(startedAt) {
   const startedTime = getTimestampMillis(startedAt);
   return Boolean(startedTime) && Date.now() - startedTime >= TASK_TIMER_REMINDER_MS;
@@ -14087,15 +14064,14 @@ async function handleTaskTimerReminder(task, isFollowUp = false) {
     return;
   }
 
-  const reminderCount = Math.max(
-    Number.isFinite(task.reminderCount) ? task.reminderCount : 0,
-    getElapsedTaskTimerReminderCount(reminderAnchorStartedAt)
-  );
-  const unattendedSince =
-    task.unattendedSince ||
-    (reminderCount > 0
-      ? getTaskTimerUnattendedSince(reminderAnchorStartedAt)
-      : new Date());
+  if (!isCurrentTaskTimerReminder(task.id, task.reminderToken)) {
+    return;
+  }
+
+  const sameAnchor = getTimestampMillis(reminderAnchorStartedAt) ===
+    getTimestampMillis(task.reminderAnchorStartedAt);
+  const reminderCount = sameAnchor && Number.isFinite(task.reminderCount) ? task.reminderCount : 0;
+  const unattendedSince = sameAnchor && task.unattendedSince ? task.unattendedSince : new Date();
 
   if (reminderCount >= TASK_TIMER_MAX_UNANSWERED_REMINDERS) {
     await autoStopUnansweredTaskTimer(latestTask, unattendedSince);
@@ -14138,6 +14114,8 @@ async function handleTaskTimerReminder(task, isFollowUp = false) {
     return;
   }
 
+  void showTaskTimerReminderNotification(latestTask, elapsedMs);
+
   scheduleTaskTimerFollowUpReminder({
     ...latestTask,
     reminderAnchorStartedAt,
@@ -14170,15 +14148,14 @@ async function handleGeneralTimerReminder(timer, isFollowUp = false) {
     return;
   }
 
-  const reminderCount = Math.max(
-    Number.isFinite(timer.reminderCount) ? timer.reminderCount : 0,
-    getElapsedTaskTimerReminderCount(reminderAnchorStartedAt)
-  );
-  const unattendedSince =
-    timer.unattendedSince ||
-    (reminderCount > 0
-      ? getTaskTimerUnattendedSince(reminderAnchorStartedAt)
-      : new Date());
+  if (!isCurrentTaskTimerReminder(timer.id, timer.reminderToken)) {
+    return;
+  }
+
+  const sameAnchor = getTimestampMillis(reminderAnchorStartedAt) ===
+    getTimestampMillis(timer.reminderAnchorStartedAt);
+  const reminderCount = sameAnchor && Number.isFinite(timer.reminderCount) ? timer.reminderCount : 0;
+  const unattendedSince = sameAnchor && timer.unattendedSince ? timer.unattendedSince : new Date();
 
   if (reminderCount >= TASK_TIMER_MAX_UNANSWERED_REMINDERS) {
     await autoStopUnansweredGeneralTimer(latestTimer, unattendedSince);
@@ -14213,6 +14190,8 @@ async function handleGeneralTimerReminder(timer, isFollowUp = false) {
     return;
   }
 
+  void showTaskTimerReminderNotification(latestTimer, elapsedMs);
+
   scheduleTaskTimerFollowUpReminder({
     ...latestTimer,
     reminderAnchorStartedAt,
@@ -14223,7 +14202,38 @@ async function handleGeneralTimerReminder(timer, isFollowUp = false) {
   setStatus(isFollowUp ? "General timer reminder repeated." : "General timer reminder.", "success");
 }
 
+function formatTimerAutoStopTimes(startedAtValue, stoppedAtValue, autoStoppedAtValue) {
+  const dates = [startedAtValue, stoppedAtValue, autoStoppedAtValue].map(normalizeTimestampDate);
+  const crossesMidnight = dates.some((date) => date.toDateString() !== dates[0].toDateString());
+  const formatter = new Intl.DateTimeFormat(undefined, {
+    ...(crossesMidnight ? { dateStyle: "short" } : {}),
+    timeStyle: "short",
+  });
+  const [start, end, autoStop] = dates.map((date) => formatter.format(date));
+  return `Start: ${start}; recorded end: ${end}; auto-stopped at: ${autoStop}.`;
+}
+
+async function showTaskTimerReminderNotification(timer, elapsedMs) {
+  if (!state.isNotificationsEnabled || typeof Notification === "undefined" || Notification.permission !== "granted") {
+    return;
+  }
+
+  try {
+    await showBrowserNotification("Timer reminder", {
+      body: `${timer.description || "General timer"} has been running for ${formatDuration(elapsedMs)}. Continue, complete, or stop it in chat.`,
+      tag: `task-timer-${state.roomId}-${timer.id}`,
+      renotify: true,
+      badge: "./icons/icon-192.png",
+      icon: "./icons/icon-192.png",
+      data: { roomId: state.roomId, taskId: timer.isGeneralTimer ? null : timer.id, notificationType: "task-timer-reminder" },
+    });
+  } catch (error) {
+    console.error("Timer reminder notification failed:", error);
+  }
+}
+
 async function autoStopUnansweredTaskTimer(task, unattendedSince) {
+  const autoStoppedAt = new Date();
   const stoppedAt = normalizeTimestampDate(unattendedSince);
   const elapsedMs = Math.max(
     0,
@@ -14244,13 +14254,14 @@ async function autoStopUnansweredTaskTimer(task, unattendedSince) {
   }
 
   postLocalTaskMessage(
-    `Timer auto-stopped for Task ${formatTaskId(task.id)} after ${formatDuration(elapsedMs)} because two reminders went unanswered: ${task.description}`
+    `Timer auto-stopped for Task ${formatTaskId(task.id)} after ${formatDuration(elapsedMs)} because two reminders went unanswered: ${task.description}. ${formatTimerAutoStopTimes(task.activeTimerStartedAt || task.startedAt, stoppedAt, autoStoppedAt)}`
   );
   scheduleDayIdleTaskReminder();
   setStatus("Task timer auto-stopped.", "success");
 }
 
 async function autoStopUnansweredGeneralTimer(timer, unattendedSince) {
+  const autoStoppedAt = new Date();
   const stoppedAt = normalizeTimestampDate(unattendedSince);
   const elapsedMs = Math.max(0, stoppedAt.getTime() - getTimestampMillis(timer.activeTimerStartedAt || timer.startedAt));
 
@@ -14281,6 +14292,9 @@ async function autoStopUnansweredGeneralTimer(timer, unattendedSince) {
     );
   }
 
+  postLocalTaskMessage(
+    `General timer auto-stopped after ${formatDuration(elapsedMs)} because two reminders went unanswered. ${formatTimerAutoStopTimes(timer.activeTimerStartedAt || timer.startedAt, stoppedAt, autoStoppedAt)}`
+  );
   const summary = await buildDailyTaskSummary({ includePlan: true });
   postLocalTaskMessage(summary);
   scheduleDayIdleTaskReminder();

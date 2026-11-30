@@ -309,7 +309,7 @@ appSettings/alexa/commandAudit/{auditId}
 - `/task process continue` resumes the last task process for the current room and user.
 - `/task start` starts a general timer without linking it to a task.
 - `/task start deployment work` starts a general timer with an optional description.
-- `/task start <id> deployment work` starts a timer on a task with an optional timer description. Timers remind you locally after 25 minutes, then every 5 minutes until you continue, complete, or stop it. If two reminders go unanswered, the timer auto-stops and records time only through the first unanswered reminder.
+- `/task start <id> deployment work` starts a timer on a task with an optional timer description. Timers remind you in chat and through desktop notifications (when enabled and permitted) after 25 minutes, then every 5 minutes until you continue, complete, or stop it. Only issued reminders count: reopening a suspended or reloaded chat shows a reminder before beginning the unanswered-reminder sequence. If two reminders go unanswered, the timer auto-stops and records time only through the first actual unanswered reminder. The auto-stop message includes the start, recorded end, duration, and auto-stop time, with dates when crossing midnight.
 - `/task stop` stops your current active timer, whether it is general or linked to a task.
 - `/task stop <id>` stops your running timer and adds the elapsed time to the task.
 - `/task continue` keeps the general timer active and resets the next reminder to 25 minutes.
